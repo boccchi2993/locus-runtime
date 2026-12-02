@@ -18,6 +18,11 @@ const SUITES = [
   'network-runtime.test.cjs',
   'network-credentials.test.cjs',
   'mcp-client.test.cjs',
+  // structured connection reports (401 with the credential version that
+  // went on the wire + host ownership of the state decision, 403 as a
+  // refusal, timeout / cors / network via the origin probe, a replaced
+  // credential opening a fresh session, the report never carrying the token)
+  'mcp-connection-reports.test.cjs',
   'shell-mcp.test.cjs',
   'runtime-visibility.test.cjs',
   'mutation-policy.test.cjs',

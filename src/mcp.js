@@ -77,6 +77,12 @@ export const MCP_LIMITS = Object.freeze({
   elicitationSchemaMaxBytes: 64 * 1024,
   elicitationSchemaMaxProperties: 32,
   cancelNotifyTimeoutMs: 2000,
+  // After a browser transport TypeError (which does not say whether the
+  // origin was unreachable or the response was CORS-blocked), one no-cors
+  // reachability probe to the server ORIGIN decides the reported reason
+  // ('cors' when the origin answered, 'network' when it did not). 0
+  // disables the probe and keeps the plain 'network' classification.
+  corsProbeTimeoutMs: 4000,
 });
 
 const CREDENTIAL_REDACTED = '[credential redacted]';
@@ -612,6 +618,11 @@ export function createMcpTaskClient(port, deps) {
     throw new Error('createMcpTaskClient: an MCP port with servers() is required');
   }
   const credentials = deps && typeof deps.credentials === 'object' ? deps.credentials : null;
+  // Host policy knob for the transport-failure origin probe (MCP_LIMITS
+  // .corsProbeTimeoutMs by default; 0 disables the probe). The frozen
+  // limits object is never mutated — a host passes its own value here.
+  const corsProbeMs = deps && Number.isFinite(deps.corsProbeTimeoutMs) && deps.corsProbeTimeoutMs >= 0
+    ? deps.corsProbeTimeoutMs : MCP_LIMITS.corsProbeTimeoutMs;
   const sessions = new Map(); // serverId → session (task lifetime)
 
   function newSession(rec) {
@@ -620,6 +631,7 @@ export function createMcpTaskClient(port, deps) {
       url: rec.url,
       displayName: rec.displayName || rec.id,
       credential: rec.credential || null,
+      bindingVersion: null, // the credential version this session was opened with
       protocolVersion: null,
       sessionId: null,
       nextId: 1,
@@ -638,6 +650,72 @@ export function createMcpTaskClient(port, deps) {
     try {
       if (typeof port.setState === 'function') port.setState(serverId, state, reason);
     } catch (e) { /* the port validates; a refusal never breaks the client */ }
+  }
+
+  // Structured connection report (the host decides what to show). Every
+  // connection-relevant outcome is reported to the port as ONE plain object
+  //   { kind: 'needs-connection' | 'credential-rejected' | 'forbidden'
+  //            | 'unavailable' | 'unreachable',
+  //     reason: <stable token or null>, httpStatus: <number or null>,
+  //     phase: 'initialize' | 'tools-list' | 'call' | 'notification' | null,
+  //     tool: <tool name or null>, credential: <name or null>,
+  //     credentialVersion: <the version the request was sent with, or null> }
+  // The runtime never decides which dialog a user sees — it reports. For
+  // 'credential-rejected' the port may TAKE OWNERSHIP of the state decision
+  // by returning true synchronously (the host knows whether the credential
+  // was replaced since that request went out — a stale 401 must not drop a
+  // newer connection); a port without reportConnection, or one that returns
+  // anything but true, gets the runtime's own state write exactly as before.
+  // Fully contained: a throwing port never breaks the client.
+  function reportConnectionQuiet(serverId, report) {
+    try {
+      if (typeof port.reportConnection !== 'function') return false;
+      return port.reportConnection(serverId, report) === true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // The credential version the task's credential port currently reports for
+  // this session's credential (bindings() metadata; never a value). null
+  // when the port has no version or the read fails.
+  async function bindingVersionOf(session) {
+    if (!session.credential || !credentials || typeof credentials.bindings !== 'function') return null;
+    let bindings = null;
+    try {
+      bindings = await credentials.bindings();
+    } catch (e) { return null; }
+    const binding = Array.isArray(bindings)
+      ? bindings.find((b) => b && b.name === session.credential) : null;
+    return binding && binding.version !== undefined && binding.version !== null ? binding.version : null;
+  }
+
+  // One no-cors reachability probe to the server ORIGIN: a browser
+  // transport TypeError is the same for "host unreachable" and "answer
+  // blocked by CORS", so after the failure the origin is asked once,
+  // bodyless, unauthenticated, with a short deadline. An opaque response
+  // (any status) means the origin answered → the failure was CORS; a
+  // rejection means it did not → network. Never runs when the task is
+  // already cancelled; every failure contained.
+  async function classifyTransportFailure(session, signal) {
+    if (!(corsProbeMs > 0)) return 'network';
+    if (signal && signal.aborted) return 'network';
+    let originUrl;
+    try {
+      originUrl = new URL(session.url).origin + '/';
+    } catch (e) { return 'network'; }
+    try {
+      await fetchWithDeadline(originUrl, {
+        method: 'GET',
+        mode: 'no-cors',
+        credentials: 'omit',
+        redirect: 'manual',
+        cache: 'no-store',
+      }, corsProbeMs, null, async () => true);
+      return 'cors';
+    } catch (e) {
+      return 'network';
+    }
   }
 
   // Transient-failure notification (C3 §5.5): a loss the client classifies
@@ -674,6 +752,14 @@ export function createMcpTaskClient(port, deps) {
 
   function checkUsable(rec) {
     if (rec.state === 'needs-connection') {
+      // The task asked for a server the user has not connected: reported so
+      // the host can offer the connection where the user is (the state
+      // decision stays the host's — nothing is written here).
+      reportConnectionQuiet(rec.id, {
+        kind: 'needs-connection', reason: null, httpStatus: null,
+        phase: null, tool: null,
+        credential: rec.credential || null, credentialVersion: null,
+      });
       throw errOf('needs-connection', 'mcp: server ' + rec.id
         + ' is not connected — the user can connect it in Settings → Capabilities.'
         + ' You cannot connect it.');
@@ -690,9 +776,12 @@ export function createMcpTaskClient(port, deps) {
   // ever sends to its server record's url) and the address is inside
   // the credential's binding (origin + pathPrefix). Any miss stops the
   // send and drops the server to needs-connection. The value is
-  // resolved exactly once per request, immediately before it goes out.
-  async function resolveBearer(session) {
-    if (!session.credential) return null;
+  // resolved exactly once per request, immediately before it goes out,
+  // together with the credential VERSION it was taken from — that
+  // version rides on every report so the host can tell a stale refusal
+  // (a request sent with a since-replaced credential) from a current one.
+  async function resolveAuth(session) {
+    if (!session.credential) return { bearer: null, credential: null, credentialVersion: null };
     if (!credentials || typeof credentials.value !== 'function'
       || typeof credentials.bindings !== 'function') {
       return bindingMismatch(session.serverId);
@@ -722,7 +811,16 @@ export function createMcpTaskClient(port, deps) {
     if (typeof value !== 'string' || !value.length || /[\u0000-\u001f\u007f]/.test(value)) {
       return bindingMismatch(session.serverId);
     }
-    return value;
+    return {
+      bearer: value,
+      credential: session.credential,
+      credentialVersion: binding.version !== undefined && binding.version !== null
+        ? binding.version : null,
+    };
+  }
+
+  async function resolveBearer(session) {
+    return (await resolveAuth(session)).bearer;
   }
 
   function bindingMismatch(serverId) {
@@ -794,6 +892,15 @@ export function createMcpTaskClient(port, deps) {
     const readonly = !!o.readonly;
     const onServerRequest = typeof o.onServerRequest === 'function' ? o.onServerRequest : null;
     let attempt = 0;
+    let lastCtx = null; // the report context of the request currently on the wire
+    const reportFromLast = (over) => {
+      if (!lastCtx) return false;
+      return reportConnectionQuiet(session.serverId, Object.assign({
+        kind: 'unreachable', reason: null, httpStatus: null,
+        phase: lastCtx.phase, tool: lastCtx.tool,
+        credential: lastCtx.credential, credentialVersion: lastCtx.credentialVersion,
+      }, over || {}));
+    };
     for (;;) {
       try {
         return await postOnce(session, body);
@@ -822,12 +929,28 @@ export function createMcpTaskClient(port, deps) {
 
     async function postOnce(sessionRef) {
       throwIfCancelledLocal(signal);
-      const bearer = await resolveBearer(sessionRef);
+      const auth = await resolveAuth(sessionRef);
       throwIfCancelledLocal(signal);
+      const bearer = auth.bearer;
       const initialize = body._initialize === true;
       const headers = initialize
         ? baseHeaders(sessionRef, bearer)
         : sessionHeaders(sessionRef, bearer);
+      // The report context of THIS request: which protocol step, which
+      // tool, which credential version went on the wire.
+      const ctx = {
+        initialize: initialize,
+        phase: initialize ? 'initialize'
+          : body.method === 'tools/list' ? 'tools-list'
+            : body.method === 'tools/call' ? 'call'
+              : typeof body.method === 'string' && body.method.indexOf('notifications/') === 0
+                ? 'notification' : null,
+        tool: body.method === 'tools/call' && body.params && typeof body.params.name === 'string'
+          ? body.params.name : null,
+        credential: auth.credential,
+        credentialVersion: auth.credentialVersion,
+      };
+      lastCtx = ctx;
       const wire = { jsonrpc: '2.0' };
       if (body.id !== undefined) wire.id = body.id;
       if (body.method !== undefined) wire.method = body.method;
@@ -857,21 +980,39 @@ export function createMcpTaskClient(port, deps) {
         }
         if (e && e.networkCode === 'network_timeout') {
           noteFailureQuiet(sessionRef.serverId, 'timeout');
+          reportConnectionQuiet(sessionRef.serverId, {
+            kind: 'unreachable', reason: 'timeout', httpStatus: null,
+            phase: ctx.phase, tool: ctx.tool,
+            credential: ctx.credential, credentialVersion: ctx.credentialVersion,
+          });
           throw errOf('unreachable', unreachableMsg(sessionRef.serverId, 'timeout'),
             'timeout');
         }
         if (e instanceof DirectTransportFailure) {
-          noteFailureQuiet(sessionRef.serverId, 'network');
-          throw errOf('unreachable', unreachableMsg(sessionRef.serverId, 'network'),
+          // A pre-dispatch transport TypeError: unreachable or CORS — one
+          // origin probe tells them apart for the report and the note.
+          const reason = await classifyTransportFailure(sessionRef, signal);
+          noteFailureQuiet(sessionRef.serverId, reason);
+          reportConnectionQuiet(sessionRef.serverId, {
+            kind: 'unreachable', reason: reason, httpStatus: null,
+            phase: ctx.phase, tool: ctx.tool,
+            credential: ctx.credential, credentialVersion: ctx.credentialVersion,
+          });
+          throw errOf('unreachable', unreachableMsg(sessionRef.serverId, reason),
             'network');
         }
         noteFailureQuiet(sessionRef.serverId, 'network');
+        reportConnectionQuiet(sessionRef.serverId, {
+          kind: 'unreachable', reason: 'network', httpStatus: null,
+          phase: ctx.phase, tool: ctx.tool,
+          credential: ctx.credential, credentialVersion: ctx.credentialVersion,
+        });
         throw errOf('unreachable', unreachableMsg(sessionRef.serverId, 'network'),
           'network');
       }
 
       try {
-        const finalResponse = await consumeResponse(handle, bearer, { initialize: initialize });
+        const finalResponse = await consumeResponse(handle, bearer, ctx);
         noteSuccessQuiet(sessionRef.serverId); // a completed request clears the transient note
         return finalResponse;
       } finally {
@@ -883,9 +1024,22 @@ export function createMcpTaskClient(port, deps) {
     async function consumeResponse(handle, bearer, ctxOpts) {
       const hasId = body.id !== undefined;
       const status = handle.status;
+      const report = (over) => reportConnectionQuiet(session.serverId, Object.assign({
+        kind: null, reason: null, httpStatus: status,
+        phase: ctxOpts.phase, tool: ctxOpts.tool,
+        credential: ctxOpts.credential, credentialVersion: ctxOpts.credentialVersion,
+      }, over || {}));
 
       if (status === 401) {
-        setStateQuiet(session.serverId, 'needs-connection');
+        // The service refused the credential that went on the wire. The
+        // report names that credential's VERSION; a host that tracks
+        // replacements takes the state decision (returning true), every
+        // other port gets the runtime's own write as before. Either way
+        // the session is dead for this credential: reset it so the next
+        // use re-handshakes with whatever credential is current.
+        const handled = report({ kind: 'credential-rejected' });
+        if (!handled) setStateQuiet(session.serverId, 'needs-connection');
+        resetSession(session);
         throw errOf('credential-refused', 'mcp: server ' + session.serverId
           + ' rejected the credential (http-401). Ask the user to reconnect it'
           + ' in Settings → Capabilities.');
@@ -896,15 +1050,30 @@ export function createMcpTaskClient(port, deps) {
       if (ctxOpts.initialize && (status === 400 || status === 403
         || status === 404 || status === 405)) {
         setStateQuiet(session.serverId, 'unavailable', 'http-' + status);
+        report({ kind: status === 403 ? 'forbidden' : 'unavailable', reason: 'http-' + status });
         throw errOf('unavailable', 'mcp: server ' + session.serverId
           + ' cannot be used: http-' + status
           + (status === 404 || status === 405
-            ? ' (this address does not provide Streamable HTTP)' : ''));
+            ? ' (this address does not provide Streamable HTTP)'
+            : status === 403
+              ? ' (the credential is accepted but not allowed to start a session)'
+              : ''));
+      }
+      if (status === 403) {
+        // Accepted credential, refused action: not a connection problem
+        // and never an unknown outcome (a 403 is processed as a refusal).
+        // Reported with the tool name so the host can name what was refused.
+        report({ kind: 'forbidden', reason: 'http-403' });
+        throw errOf('forbidden', 'mcp: server ' + session.serverId
+          + ' refused ' + (ctxOpts.phase === 'call' ? 'the call to ' + String(ctxOpts.tool) : 'the request')
+          + ' (http-403): the credential is accepted but not allowed to do this;'
+          + ' nothing was performed.');
       }
       if (status === 429 || status >= 500) {
         // Definitive transient: the server answered without processing
         // (C3 §6.8 "暂时性故障，请求确定没被处理").
         noteFailureQuiet(session.serverId, 'http-' + status);
+        report({ kind: 'unavailable', reason: 'http-' + status });
         throw errOf('unreachable', unreachableMsg(session.serverId, 'http-' + status));
       }
       if (status === 202) {
@@ -976,9 +1145,11 @@ export function createMcpTaskClient(port, deps) {
           if (isCancelledShape(e)) throw e;
           if (e && e.networkCode === 'network_timeout') {
             noteFailureQuiet(serverId, 'timeout');
+            reportFromLast({ reason: 'timeout' });
             throw errOf('unreachable', unreachableMsg(serverId, 'timeout'), 'timeout');
           }
           noteFailureQuiet(serverId, 'network');
+          reportFromLast({ reason: 'network' });
           throw errOf('unreachable', unreachableMsg(serverId, 'network'), 'network');
         }
         if (chunk.done) break;
@@ -1136,10 +1307,12 @@ export function createMcpTaskClient(port, deps) {
             if (isCancelledShape(e)) throw e;
             if (e && e.networkCode === 'network_timeout') {
               noteFailureQuiet(session.serverId, 'timeout');
+              reportFromLast({ reason: 'timeout' });
               throw errOf('unreachable', unreachableMsg(session.serverId, 'timeout'),
                 'timeout');
             }
             noteFailureQuiet(session.serverId, 'stream-closed-early');
+            reportFromLast({ reason: 'stream-closed-early' });
             throw errOf('stream-early-end',
               unreachableMsg(session.serverId, 'stream closed early'),
               'stream closed early');
@@ -1176,6 +1349,7 @@ export function createMcpTaskClient(port, deps) {
       if (signal) signal.removeEventListener('abort', onTaskAbort);
       // The stream ended without a final response (C3 §6.4).
       noteFailureQuiet(session.serverId, 'stream-closed-early');
+      reportFromLast({ reason: 'stream-closed-early' });
       throw errOf('stream-early-end',
         unreachableMsg(session.serverId, 'stream closed early'),
         'stream closed early');
@@ -1196,6 +1370,10 @@ export function createMcpTaskClient(port, deps) {
         clientInfo: MCP_CLIENT_INFO,
       },
     }, { readonly: true, signal: o.signal, telemetry: o.telemetry });
+    // The credential version this session was opened with: a later
+    // credential replacement makes acquireSession open a fresh session
+    // instead of reusing one authenticated with the old value.
+    session.bindingVersion = await bindingVersionOf(session);
     if (resp.message && resp.message.error) {
       throw errOf('rpc-error', 'mcp: server ' + session.serverId
         + ' returned an error for initialize: ' + describeRpcError(resp.message.error));
@@ -1204,6 +1382,11 @@ export function createMcpTaskClient(port, deps) {
       ? resp.message.result.protocolVersion : undefined;
     if (MCP_PROTOCOL_VERSIONS.indexOf(version) === -1) {
       setStateQuiet(session.serverId, 'unavailable', 'unsupported-protocol');
+      reportConnectionQuiet(session.serverId, {
+        kind: 'unavailable', reason: 'unsupported-protocol', httpStatus: null,
+        phase: 'initialize', tool: null,
+        credential: session.credential, credentialVersion: session.bindingVersion,
+      });
       throw errOf('unsupported-protocol', 'mcp: server ' + session.serverId
         + ' speaks protocol version ' + (version === undefined ? '(none)' : String(version))
         + '; this client supports ' + MCP_PROTOCOL_VERSIONS.join(', ')
@@ -1234,6 +1417,11 @@ export function createMcpTaskClient(port, deps) {
     if (!accepted) {
       resetSession(session);
       noteFailureQuiet(session.serverId, 'handshake');
+      reportConnectionQuiet(session.serverId, {
+        kind: 'unavailable', reason: 'handshake', httpStatus: null,
+        phase: 'notification', tool: null,
+        credential: session.credential, credentialVersion: null,
+      });
       throw errOf('unreachable', unreachableMsg(session.serverId, 'initialization'
         + ' was not accepted; the next call re-handshakes'));
     }
@@ -1258,8 +1446,14 @@ export function createMcpTaskClient(port, deps) {
         + ' cannot be used: no-endpoint (the package does not declare a server address)');
     }
     let session = sessions.get(serverId);
+    const currentVersion = session ? await bindingVersionOf(session) : null;
     if (!session || session.url !== rec.url
-      || session.credential !== (rec.credential || null)) {
+      || session.credential !== (rec.credential || null)
+      // A credential replaced since this session was opened (the host
+      // bumps the version on every connect): the old session was
+      // authenticated with a value that no longer exists — start over.
+      || (session.bindingVersion !== null && currentVersion !== null
+        && session.bindingVersion !== currentVersion)) {
       session = newSession(rec);
       sessions.set(serverId, session);
     }

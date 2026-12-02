@@ -54,6 +54,7 @@ import {
   MCP_PROTOCOL_VERSIONS,
   MCP_CLIENT_INFO,
   MCP_LIMITS,
+  createMcpTaskClient,
   disposeMcpTaskClient,
 } from './mcp.js';
 
@@ -145,10 +146,16 @@ export {
 // disposeMcpTaskClient is the public task-end cleanup entry: product's
 // onTaskEnd calls it with the SAME port object it passed as context.mcp
 // to dispose the task's real runtime clients (DELETE per issued session).
+// createMcpTaskClient (C3 phase-2 follow-up): the per-task client factory a
+// host can run OUTSIDE a task to VERIFY a connection — initialize, the
+// initialized notification and tools/list through the same port contract
+// the task client uses, then dispose(). The host owns the lifetime of a
+// client it creates this way (disposeMcpTaskClient only knows task ports).
 export {
   MCP_PROTOCOL_VERSIONS,
   MCP_CLIENT_INFO,
   MCP_LIMITS,
+  createMcpTaskClient,
   disposeMcpTaskClient,
 };
 
