@@ -13,7 +13,9 @@ const { createRuntime } = require('../src/index.js');
 async function main() {
   const workspace = new M.MemoryWorkspace({ dirs: ['sub'] });
   await workspace.write('sub/print_file.py', 'print(__file__)\n');
+  await workspace.write('sub/async_script.py', 'import asyncio\nawait asyncio.sleep(0)\nprint("async-ok")\n');
   await workspace.write('sub/exit_two.py', 'import sys\nsys.exit(2)\n');
+  await workspace.write('sub/exit_huge.py', 'import sys\nsys.exit(9007199254740993)\n');
   await workspace.write('sub/name_error.py', 'print(missing_name)\n');
 
   const session = (await createRuntime({
@@ -30,6 +32,15 @@ async function main() {
       conflicts: [], writeFailed: [], notPersisted: [],
     };
     if (code.includes('sys.exit(2)')) return Object.assign({}, base, { exitCode: 2 });
+    if (code.includes('sys.exit(9007199254740993)')) {
+      return Object.assign({}, base, {
+        stderr: 'python: SystemExit status 9007199254740993 exceeds the JavaScript safe integer range; mapped to 1',
+        exitCode: 1,
+      });
+    }
+    if (code.includes('await asyncio.sleep(0)')) {
+      return Object.assign({}, base, { stdout: 'async-ok' });
+    }
     if (code.includes('missing_name')) {
       return Object.assign({}, base, {
         error: 'Traceback (most recent call last):\nNameError: name \'missing_name\' is not defined',
@@ -54,6 +65,19 @@ async function main() {
     scriptArgs: ['alpha', 'two words'],
   });
 
+  const asyncRun = await session.execute({
+    kind: 'shell', input: 'cd sub && python async_script.py', context: { filesystem: workspace },
+  });
+  assert.strictEqual(asyncRun.ok, true);
+  assert.strictEqual(asyncRun.output, 'async-ok');
+
+  const hugeExitRun = await session.execute({
+    kind: 'shell', input: 'cd sub && python exit_huge.py', context: { filesystem: workspace },
+  });
+  assert.strictEqual(hugeExitRun.ok, false);
+  assert.strictEqual(hugeExitRun.exitCode, 1);
+  assert.match(hugeExitRun.output, /9007199254740993.*mapped to 1/);
+
   const exitRun = await session.execute({
     kind: 'shell', input: 'cd sub && python exit_two.py', context: { filesystem: workspace },
   });
@@ -71,13 +95,20 @@ async function main() {
   assert(PY_WORKER_SOURCE.includes("globals()['__file__'] = __locus_file"));
   assert(PY_WORKER_SOURCE.includes('__locus_sys.argv = __locus_argv'));
   assert(PY_WORKER_SOURCE.includes('except SystemExit as __locus_exit'));
+  assert(PY_WORKER_SOURCE.includes('PyCF_ALLOW_TOP_LEVEL_AWAIT'));
+  assert(PY_WORKER_SOURCE.includes('__locus_status = await '));
+  assert(PY_WORKER_SOURCE.includes('const exactStatus = BigInt(status)'));
+  assert(PY_WORKER_SOURCE.includes('exceeds the JavaScript safe integer range; mapped to 1'));
+  assert(PY_WORKER_SOURCE.includes('Raw runPythonAsync raises SystemExit directly'));
   assert(PY_WORKER_SOURCE.includes('exitCode: exitCode'));
 
   console.log('PASS python script context includes absolute __file__ and argv');
+  console.log('PASS top-level await runs in Python script files');
   console.log('PASS Python SystemExit(2) exit code reaches the public bash result');
+  console.log('PASS oversized Python exit status stays failed with its exact value diagnosed');
   console.log('PASS Python NameError reaches the public bash result as exit code 1');
-  console.log('PASS worker source injects script context and reports numeric status');
-  console.log('4/4 Python script ergonomics checks passed');
+  console.log('PASS worker source injects script context and preserves exact status through JS');
+  console.log('6/6 Python script ergonomics checks passed');
 }
 
 main().catch((error) => {
