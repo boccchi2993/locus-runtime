@@ -208,7 +208,11 @@ async function main() {
       ['sys.exit("2")', 1, '\n2'],
       ['sys.exit("message")', 1, '\nmessage'],
       ['sys.exit(1.25)', 1, '\n1.25'],
+      ['sys.exit(9007199254740991)', Number.MAX_SAFE_INTEGER, ''],
+      ['sys.exit(-9007199254740991)', -Number.MAX_SAFE_INTEGER, ''],
       ['sys.exit(9007199254740993)', 1, /9007199254740993.*mapped to 1/],
+      ['sys.exit(10**4500)', 1, '\npython: SystemExit status positive integer (14949 bits) exceeds the JavaScript safe integer range; mapped to 1'],
+      ['sys.exit(-(10**4500))', 1, '\npython: SystemExit status negative integer (14949 bits) exceeds the JavaScript safe integer range; mapped to 1'],
       ['print(missing_name)', 1, /NameError: name 'missing_name' is not defined/],
     ];
     for (const [entry, method, wrap] of entries) {

@@ -96,7 +96,8 @@ async function main() {
   assert(PY_WORKER_SOURCE.includes('__locus_sys.argv = __locus_argv'));
   assert(PY_WORKER_SOURCE.includes('PyCF_ALLOW_TOP_LEVEL_AWAIT'));
   assert(PY_WORKER_SOURCE.includes('await __locus_result'));
-  assert(PY_WORKER_SOURCE.includes('const exactStatus = BigInt(status)'));
+  assert(PY_WORKER_SOURCE.includes('Number.isSafeInteger(number)'));
+  assert(PY_WORKER_SOURCE.includes('bits = value.bit_length()'));
   assert(PY_WORKER_SOURCE.includes('exceeds the JavaScript safe integer range; mapped to 1'));
   assert(PY_WORKER_SOURCE.includes('isinstance(exc, SystemExit)'));
   assert(PY_WORKER_SOURCE.includes('isinstance(code, int)'));
