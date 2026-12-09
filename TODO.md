@@ -34,6 +34,8 @@ Related: [Product maintenance index](https://github.com/boccchi2993/locus-produc
 > 背景：2026-10-23 本机实验，PR #32 前后各 10 次，各失败 1 次，异常均为上述 SystemError，探针 0 请求；根因在 runtime 的 Pyodide 桥接层，调查中（RT-D3）。
 
 - 进展 2026-10-30：RT-D3（Proxy 与普通函数对比实验）结果尚未收到，状态待确认；上面的临时例外继续有效。
+- 失败记录 2026-12-02（首次打到 main，没有重跑）：[run 46837581762](https://github.com/boccchi2993/locus-runtime/actions/runs/46837581762)，head SHA `5b2c659`，job `browser gates (headless Chrome)`，`python-authority` 55 通过 / 2 失败（E3、E3c），E3b 零请求通过；DIAG 原文最后一行：`SystemError: error return without exception set`。同一份代码在 PR #18 头提交 `0301746` 上通过，不是回归。
+- 进展 2026-12-09（按所有者的 2 小时止损处置，**未根治**）：根因线索、复现命令和已排除项都记在 [#19](https://github.com/boccchi2993/locus-runtime/issues/19)。要点：稳定复现是"`import pandas` 之后，本 run 里第一个失败的 `js.<fn>(...)` 方法调用"（探针始终 0 请求，边界成立）；RT-D3 有结果了——把 `makeDenied()` 的 Proxy 换成普通函数后 pandas 型仍然失败，所以不是 Proxy，不采用这个改法；具体哪条语句清掉了挂起异常没有定位到。处置：`tests/e2e-python-authority.cjs` 里 E3 的呈现检查显式隔离（KNOWN-FAIL，指向 #19，不计入通过也不决定退出码），新增硬门 E3a（被拒调用必须让 run 失败），E3b 零请求保持硬门；稳定复现脚本 `tools/repro-e3-exception-loss.cjs`。隔离不是修复，#19 关闭前本条保持打开；隔离合并后，上面的一次重跑例外对 E3 不再触发，是否作废由所有者决定。
 
 ## pyfetch denial layer changes when plugins are installed (observation, 2026-10-23)
 - [ ] Open. 本机实验（装有 lxml / Pillow 等 plugin 的 worker）中，`pyodide.http.pyfetch` 被拒绝时的文本为 `Locus Python bootstrap: no in-memory asset for <url>`，而不是 F04a 拦截层的 `Python network access is disabled in Locus`；探针 0 请求，安全性质成立。推测：plugin 安装会先加载 micropip，micropip 导入 `pyodide.http`，后者在导入时捕获了当时的 `self.fetch`（即启动期资产解析函数），之后的 F04a 替换对它无效。待确认；修复方向是让启动期解析函数在 READY 前被拦截层取代，或在 lockdown 时同时处理 pyodide.http 内部引用。
