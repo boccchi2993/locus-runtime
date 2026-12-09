@@ -1,5 +1,4 @@
-// Focused browser regression for file-script execution through the public
-// RuntimeSession.execute shell path. Run directly with:
+// Focused browser regression through public RuntimeSession.execute. Run directly with:
 //   CHROME=/usr/bin/chromium node tests/e2e-python-script-ergonomics.cjs
 // It intentionally avoids the separate Python authority/security suites.
 const crypto = require('crypto');
@@ -71,14 +70,15 @@ function buildPage() {
     + '  var workspace = createMemoryWorkspace({ dirs: ["sub"] });'
     + '  await workspace.write("sub/print_file.py", "import sys\\nprint(__file__)\\nprint(sys.argv[1:])\\n");'
     + '  await workspace.write("sub/async_script.py", "import asyncio\\nawait asyncio.sleep(0)\\nprint(\\"ASYNC_OK\\", __file__)\\n");'
-    + '  await workspace.write("sub/exit_two.py", "import sys\\nsys.exit(2)\\n");'
-    + '  await workspace.write("sub/exit_huge.py", "import sys\\nsys.exit(9007199254740993)\\n");'
-    + '  await workspace.write("sub/name_error.py", "print(missing_name)\\n");'
     + '  window.__scriptErgo.run = function (command) {'
     + '    return session.execute({ kind: "shell", input: command, context: { filesystem: workspace } });'
     + '  };'
     + '  window.__scriptErgo.runPython = function (code) {'
     + '    return session.execute({ kind: "python", input: code, context: { filesystem: workspace } });'
+    + '  };'
+    + '  window.__scriptErgo.runFile = async function (code) {'
+    + '    await workspace.write("sub/exit_case.py", code);'
+    + '    return window.__scriptErgo.run("cd sub && python exit_case.py");'
     + '  };'
     + '  window.__scriptErgo.dispose = function () { host.dispose("script ergonomics e2e complete"); };'
     + '  window.__scriptErgo.ready = true;'
@@ -164,7 +164,8 @@ async function main() {
       { process: chrome, phase: 'script-ergonomics-page', timeoutMs: 30000 });
     const state = await evaluate(cdp, 'window.__scriptErgo');
     if (!state || !state.ready) throw new Error('page initialization failed: ' + (state && state.error));
-    console.log('# executing scripts through real Chromium RuntimeSession.execute');
+    const browser = await cdp.send('Browser.getVersion');
+    console.log('# ' + browser.product + ' RuntimeSession.execute');
 
     const fileRun = await evaluate(cdp,
       'window.__scriptErgo.run("cd sub && python print_file.py alpha \'two words\'")');
@@ -188,41 +189,54 @@ async function main() {
       asyncRun.ok === true && asyncRun.output.includes('ASYNC_OK')
       && asyncRun.output.includes('/mnt/workspace/sub/async_script.py'), JSON.stringify(asyncRun));
 
-    const exitTwo = await evaluate(cdp,
-      'window.__scriptErgo.run("cd sub && python exit_two.py")');
-    console.log('# SystemExit(2) result: ' + JSON.stringify(exitTwo));
-    check('Python SystemExit(2) preserves its numeric exit code',
-      exitTwo.ok === false && exitTwo.exitCode === 2, JSON.stringify(exitTwo));
+    const entries = [
+      ['file', 'runFile', (code) => code],
+      ['-c', 'run', (code) => "python -c '" + code + "'"],
+      ['heredoc', 'run', (code) => "python <<'PY'\n" + code + '\nPY'],
+      ['direct', 'runPython', (code) => code],
+    ];
+    const cases = [
+      ['sys.exit()', 0, ''],
+      ['sys.exit(None)', 0, ''],
+      ['sys.exit(0)', 0, ''],
+      ['sys.exit(2)', 2, ''],
+      ['sys.exit(-2)', -2, ''],
+      ['sys.exit(False)', 0, ''],
+      ['sys.exit(True)', 1, ''],
+      ['sys.exit("")', 1, '\n'],
+      ['sys.exit("0")', 1, '\n0'],
+      ['sys.exit("2")', 1, '\n2'],
+      ['sys.exit("message")', 1, '\nmessage'],
+      ['sys.exit(1.25)', 1, '\n1.25'],
+      ['sys.exit(9007199254740993)', 1, /9007199254740993.*mapped to 1/],
+      ['print(missing_name)', 1, /NameError: name 'missing_name' is not defined/],
+    ];
+    for (const [entry, method, wrap] of entries) {
+      for (const [statement, exitCode, diagnostic] of cases) {
+        const code = 'import sys\nprint("user stdout", flush=True)\n'
+          + 'print("user stderr", file=sys.stderr, flush=True)\n' + statement;
+        const result = await evaluate(cdp, 'window.__scriptErgo.' + method + '(' + JSON.stringify(wrap(code)) + ')');
+        const { stdout, stderr } = entry === 'direct' ? result : {
+          stdout: result.output.split('\n', 1)[0],
+          stderr: result.output.slice('user stdout\n'.length),
+        };
+        const expectedOk = exitCode === 0;
+        const errorFlag = entry === 'direct' ? !result.success : result.isError;
+        const messageMatches = typeof diagnostic === 'string'
+          ? stderr === 'user stderr' + diagnostic
+          : stderr.startsWith('user stderr\n') && diagnostic.test(stderr);
+        const name = entry + ' ' + statement;
+        console.log('# ' + name + ' result ' + JSON.stringify(result));
+        check(name, result.ok === expectedOk && errorFlag === !expectedOk && result.exitCode === exitCode
+          && stdout === 'user stdout' && messageMatches, JSON.stringify(result));
+      }
+    }
 
-    const exitHuge = await evaluate(cdp,
-      'window.__scriptErgo.run("cd sub && python exit_huge.py")');
-    console.log('# oversized SystemExit result: ' + JSON.stringify(exitHuge));
-    check('oversized Python exit remains failed with exact-value diagnostic',
-      exitHuge.ok === false && exitHuge.exitCode === 1
-      && /9007199254740993.*mapped to 1/.test(exitHuge.output), JSON.stringify(exitHuge));
-
-    const cExit = await evaluate(cdp,
-      'window.__scriptErgo.run(' + JSON.stringify('cd sub && python -c "import sys; sys.exit(2)"') + ')');
-    console.log('# python -c SystemExit(2) result: ' + JSON.stringify(cExit));
-    check('python -c preserves SystemExit(2)', cExit.ok === false && cExit.exitCode === 2, JSON.stringify(cExit));
-
-    const heredocExit = await evaluate(cdp,
-      'window.__scriptErgo.run(' + JSON.stringify("python <<'PY'\nimport sys\nsys.exit(2)\nPY") + ')');
-    console.log('# python heredoc SystemExit(2) result: ' + JSON.stringify(heredocExit));
-    check('python heredoc preserves SystemExit(2)', heredocExit.ok === false && heredocExit.exitCode === 2,
-      JSON.stringify(heredocExit));
-
-    const directExit = await evaluate(cdp,
-      'window.__scriptErgo.runPython(' + JSON.stringify('import sys\nsys.exit(2)') + ')');
-    console.log('# direct Python SystemExit(2) result: ' + JSON.stringify(directExit));
-    check('direct Python calls preserve SystemExit(2)', directExit.success === false && directExit.exitCode === 2,
-      JSON.stringify(directExit));
-
-    const nameError = await evaluate(cdp,
-      'window.__scriptErgo.run("cd sub && python name_error.py")');
-    console.log('# NameError result: ' + JSON.stringify(nameError));
-    check('Python NameError remains a nonzero script failure',
-      nameError.ok === false && nameError.exitCode === 1 && /NameError/.test(nameError.output), JSON.stringify(nameError));
+    const bashFail = await evaluate(cdp, 'window.__scriptErgo.run("cat /mnt/workspace/absent.txt")');
+    check('ordinary Bash failure remains nonzero', bashFail.ok === false && bashFail.exitCode === 1, JSON.stringify(bashFail));
+    const bashOk = await evaluate(cdp, 'window.__scriptErgo.run("echo bash-ok")');
+    check('ordinary Bash success remains zero', bashOk.ok === true && bashOk.exitCode === 0
+      && bashOk.output === 'bash-ok', JSON.stringify(bashOk));
   } finally {
     if (cdp) {
       try { await evaluate(cdp, 'window.__scriptErgo && window.__scriptErgo.dispose && window.__scriptErgo.dispose()'); } catch (error) {}
@@ -233,7 +247,7 @@ async function main() {
     if (profileDir) await fs.rm(profileDir, { recursive: true, force: true });
   }
 
-  console.log(passed + '/9 Python script ergonomics Chromium checks passed');
+  console.log(passed + '/' + (passed + failed) + ' Python script ergonomics Chromium checks passed');
   if (failed > 0) process.exitCode = 1;
 }
 
