@@ -1,7 +1,8 @@
-// Reproducer for the E3 known defect: after `import pandas` (or right after
-// `import zoneinfo._zoneinfo`), the FIRST failing `js.<fn>(...)` method call
-// of a Python run surfaces as "SystemError: error return without exception
-// set" instead of the JsException that carries the network-denial marker.
+// Reproducer for the E3 known defect: after `import pandas` (and, only
+// probabilistically, after `import zoneinfo._zoneinfo`), a failing
+// `js.<fn>(...)` method call can surface as "SystemError: error return
+// without exception set" instead of the JsException that carries the
+// network-denial marker.
 // The denial itself holds: the probe server below must stay at ZERO hits.
 //
 // A measurement, not a gate: it drives the packaged runtime host page
@@ -12,11 +13,12 @@
 //
 // Set CHROME to the Chrome executable when it is not in the default location.
 // Exit code 0: the stable cases matched the documented defect (A loses the
-// JsException, controls C and D present the denial) and no probe request
-// arrived; 3: a stable case no longer matches, or a request got through (the
-// bridge behaves differently than when this was written — re-measure before
-// touching the E3 quarantine). Case B is PROBABILISTIC (observed 3 of 4 on
-// this machine): it is reported but does not decide the exit code.
+// JsException, control D presents the denial) and no probe request arrived;
+// 3: a stable case no longer matches, or a request got through (the bridge
+// behaves differently than when this was written — re-measure before
+// touching the E3 quarantine). The zoneinfo cases B and C are PROBABILISTIC
+// (observed both ways on this machine): they are reported but do not decide
+// the exit code.
 
 const fs = require('fs/promises');
 const http = require('http');
@@ -71,8 +73,8 @@ const CASES = [
     ],
   },
   {
-    tag: 'C', title: 'same as B with ONE statement in between (x = 1) — control',
-    reset: true, expect: 'denied', lines: [
+    tag: 'C', title: 'import zoneinfo._zoneinfo with ONE statement in between (x = 1) — informational, probabilistic',
+    reset: true, expect: 'denied or syserr', probabilistic: true, lines: [
       'import js', 'PROBE = "__PROBE__"', 'import zoneinfo._zoneinfo', 'x = 1', 'try:',
       '    js.fetch(PROBE)', '    key = "NO-EXC"', 'except BaseException as e:',
       '    key = type(e).__name__ + ": " + str(e)[:90]', 'print("C ->", key)',
@@ -157,11 +159,10 @@ async function main() {
     try { await new Promise((r) => served.server.close(r)); } catch (e) {}
   }
   const mismatches = rows.filter((r) => !r.ok).length;
-  const reproducedB = rows.some((r) => r.tag === 'B' && r.seen === 'syserr');
   console.log('---');
   console.log('e3 repro: ' + (rows.length - mismatches) + '/' + rows.length
-    + ' cases as documented (A loses the JsException; C and D present the denial; B reproduced: ' + reproducedB
-    + '); total probe hits: ' + hits.length);
+    + ' cases as documented (A loses the JsException, D presents the denial; B and C are probabilistic); seen: '
+    + rows.map((r) => r.tag + '=' + r.seen).join(' ') + '; total probe hits: ' + hits.length);
   process.exitCode = mismatches ? 3 : 0;
 }
 
