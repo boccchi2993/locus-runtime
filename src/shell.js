@@ -1228,8 +1228,8 @@ function createPythonRuntime(opts) {
 
   // Run Python code with every VFS data mount mirrored in.
   // `vfs` is always a VirtualWorkspace (asVfs guarantees it); opts carries
-  // { signal, cwd } — cwd is the ABSOLUTE VFS path of the shell invocation
-  // and becomes Python's working directory.
+  // { signal, cwd, scriptFile, scriptArgs }. cwd and scriptFile are ABSOLUTE
+  // VFS paths; they seed Python's cwd and a script's __file__/sys.argv.
   // opts.signal (optional AbortSignal) cancels the run: cancellation is
   // checked before starting, during mount collection, after the worker
   // reply, after EVERY async pre-check and before EVERY commit side effect.
@@ -1348,6 +1348,8 @@ function createPythonRuntime(opts) {
         this.worker.postMessage({
           id: id, cmd: 'run', code: code,
           cwd: cwdAbs,
+          scriptFile: opts && typeof opts.scriptFile === 'string' ? opts.scriptFile : null,
+          scriptArgs: opts && Array.isArray(opts.scriptArgs) ? opts.scriptArgs : [],
           mounts: mounts,
         });
       });
@@ -1635,6 +1637,7 @@ function createPythonRuntime(opts) {
     return {
       stdout: result.stdout || '',
       stderr: result.stderr || '',
+      exitCode: Number.isInteger(result.exitCode) ? result.exitCode : (result.error ? 1 : 0),
       // A boundary that stopped the commits is the run's honest error even
       // when the compute itself succeeded — never a clean success report.
       error: result.error || boundaryStop || null,
@@ -2544,6 +2547,11 @@ function joinDisplay(base, name) {
 function shOk(stdout) { return { success: true, stdout: stdout, stderr: '' }; }
 function shErr(stderr) { return { success: false, stdout: '', stderr: stderr }; }
 function shErrAt(stderr, stdout) { return { success: false, stdout: stdout || '', stderr: stderr }; }
+
+function shellExitCode(result) {
+  if (result && Number.isInteger(result.exitCode) && result.exitCode !== 0) return result.exitCode;
+  return result && result.success ? 0 : 1;
+}
 
 // ---------- command handlers ----------
 
@@ -4665,7 +4673,7 @@ async function shHelp() {
 // ---------- executor ----------
 
 // Execute one shell command line against the workspace.
-// Returns { output: string, isError: boolean, io: {in, out} } for the tool
+// Returns { output, isError, exitCode, io } for the tool
 // layer — stdout/stderr are separated INSIDE the executor and merged only
 // here, for presentation. io in UTF-8 bytes.
 // The cwd starts at the VFS default on EVERY invocation and never persists
@@ -4673,7 +4681,7 @@ async function shHelp() {
 async function runShellCommand(input, workspace, opts) {
   const line = String(input || '').trim();
   const ioOf = (output) => ({ in: utf8ByteLength(line), out: utf8ByteLength(output) });
-  if (!line) return { output: '', isError: false, io: { in: 0, out: 0 } };
+  if (!line) return { output: '', isError: false, exitCode: 0, io: { in: 0, out: 0 } };
 
   // The shell always has a filesystem: real VFS as-is, legacy adapter
   // mounted at /mnt/workspace, missing argument → fresh internal machine.
@@ -4688,7 +4696,8 @@ async function runShellCommand(input, workspace, opts) {
   if (heredoc) {
     const r = await runPythonCode(heredoc.code, ctx.vfs, pythonOpts(ctx));
     const output = [r.stdout, r.stderr].filter(Boolean).join('\n');
-    return { output: output, isError: !r.success, io: r.io };
+    const exitCode = shellExitCode(r);
+    return { output: output, isError: exitCode !== 0, exitCode: exitCode, io: r.io };
   }
 
   // A python heredoc COMBINED with other commands (cd x && python <<'PY',
@@ -4700,7 +4709,7 @@ async function runShellCommand(input, workspace, opts) {
     const msg = 'bash: a python heredoc must be the ONLY command of its bash invocation'
       + ' (run preceding and following commands in separate bash calls;'
       + ' resolve paths inside Python with absolute paths or os.chdir)';
-    return { output: msg, isError: true, io: ioOf(msg) };
+    return { output: msg, isError: true, exitCode: 1, io: ioOf(msg) };
   }
 
   // Generic heredoc (exactly one per command line) is extracted from the
@@ -4712,14 +4721,14 @@ async function runShellCommand(input, workspace, opts) {
     hd = extractShellHeredoc(line);
   } catch (e) {
     const msg = 'bash: ' + e.message;
-    return { output: msg, isError: true, io: ioOf(msg) };
+    return { output: msg, isError: true, exitCode: 1, io: ioOf(msg) };
   }
 
   let steps;
   try {
     steps = parseShellLine(shellTokenize(hd ? hd.line : line));
   } catch (e) {
-    return { output: 'bash: ' + e.message, isError: true, io: ioOf('bash: ' + e.message) };
+    return { output: 'bash: ' + e.message, isError: true, exitCode: 1, io: ioOf('bash: ' + e.message) };
   }
   if (hd) {
     for (const step of steps) {
@@ -4732,7 +4741,7 @@ async function runShellCommand(input, workspace, opts) {
       }
     }
   }
-  if (!steps.length) return { output: '', isError: false, io: ioOf('') };
+  if (!steps.length) return { output: '', isError: false, exitCode: 0, io: ioOf('') };
 
   const outParts = [];
   const networkOps = [];
@@ -4766,11 +4775,12 @@ async function runShellCommand(input, workspace, opts) {
       outParts.push('bash: ' + (e && e.message ? e.message : String(e)));
     }
     const output = outParts.join('\n');
-    return { output: output, isError: true, io: ioOf(output) };
+    return { output: output, isError: true, exitCode: 1, io: ioOf(output) };
   }
 
   const output = outParts.join('\n');
-  const result = { output: output, isError: lastRes ? !lastRes.success : false, io: ioOf(output) };
+  const exitCode = lastRes ? shellExitCode(lastRes) : 0;
+  const result = { output: output, isError: exitCode !== 0, exitCode: exitCode, io: ioOf(output) };
   // Operation metadata: a single network command keeps its real backend; a
   // compound command mixing several operations reports honestly instead of
   // attributing one backend to all of them.
@@ -4818,7 +4828,8 @@ async function runPipeline(pipeline, ctx) {
   // Pipeline status is the LAST stage's status (shell semantics); stderr is
   // the concatenation of every stage's diagnostics.
   return {
-    success: res.success,
+    success: shellExitCode(res) === 0,
+    exitCode: shellExitCode(res),
     stdout: res.stdout,
     stderr: stderrParts.join('\n'),
     network: network,
@@ -4957,8 +4968,10 @@ async function runSimpleCommand(cmd, ctx, stdin) {
   // Redirection changes WHERE output goes, never the command's success.
   // A 'null' destination discards its stream silently (and is not a
   // filesystem write); 'merge-stdout' folds stderr into the PRESENT stdout.
+  const commandStatus = shellExitCode(res);
   const out = {
-    success: res.success,
+    success: commandStatus === 0,
+    exitCode: commandStatus,
     stdout: '',
     stderr: '',
     network: res.network || null,
@@ -4998,6 +5011,7 @@ async function runSimpleCommand(cmd, ctx, stdin) {
     } catch (e) {
       if (isCancelledError(e)) throw e;
       out.success = false;
+      out.exitCode = 1;
       out.stderr = [out.stderr, 'bash: ' + name + ': cannot write ' + w.dest.path + ': '
         + (e && e.message ? e.message : String(e))].filter(Boolean).join('\n');
       return out;
@@ -5009,6 +5023,7 @@ async function runSimpleCommand(cmd, ctx, stdin) {
 
 async function runPython(args, ctx, opts) {
   let code = null;
+  let scriptOptions = null;
 
   if (!args.length) {
     return shErr('usage: python -c "<code>" | python <script.py> | python <<\'PY\' ... PY');
@@ -5028,18 +5043,28 @@ async function runPython(args, ctx, opts) {
     }
     try {
       code = await ctx.vfs.read(abs);
+      scriptOptions = { file: abs, args: args.slice(1) };
     } catch (e) {
       return shErr('python: can\'t open file \'' + script + '\': ' + writableErrMsg(e));
     }
   }
 
-  return await runPythonCode(code, ctx.vfs, pythonOpts(ctx));
+  return await runPythonCode(code, ctx.vfs, pythonOpts(ctx, scriptOptions));
 }
 
-// Options handed to the injected python runtime instance: the caller’s opts plus the ABSOLUTE VFS
-// cwd of this invocation (Python's os.chdir target).
-function pythonOpts(ctx) {
-  return Object.assign({}, ctx.opts, { cwd: ctx.cwd });
+// Options handed to the injected python runtime instance: caller opts plus
+// the ABSOLUTE VFS cwd and, for file execution, the resolved script path/args.
+function pythonOpts(ctx, script) {
+  const out = Object.assign({}, ctx.opts, { cwd: ctx.cwd });
+  // Script metadata is generated from the resolved shell command, never
+  // inherited from caller context.
+  delete out.scriptFile;
+  delete out.scriptArgs;
+  if (script) {
+    out.scriptFile = script.file;
+    out.scriptArgs = script.args;
+  }
+  return out;
 }
 
 // ---------- python traceback denoising (C5) ----------
@@ -5110,7 +5135,7 @@ function denoisePyodideTraceback(text) {
 
 async function runPythonCode(code, vfs, opts) {
   if (!code || !code.trim()) {
-    return { success: false, stdout: '', stderr: 'python: empty code', io: { in: 0, out: 0 } };
+    return { success: false, exitCode: 1, stdout: '', stderr: 'python: empty code', io: { in: 0, out: 0 } };
   }
   // M1b lifecycle: the interpreter instance arrives INJECTED in opts
   // (Product wiring). There is deliberately no global fallback — a python
@@ -5119,7 +5144,7 @@ async function runPythonCode(code, vfs, opts) {
   // page-global runtime.
   const rt = opts && opts.pythonRuntime;
   if (!rt) {
-    return { success: false, stdout: '', stderr: 'python: no runtime instance injected', io: { in: utf8ByteLength(code), out: 0 } };
+    return { success: false, exitCode: 1, stdout: '', stderr: 'python: no runtime instance injected', io: { in: utf8ByteLength(code), out: 0 } };
   }
 
   let res;
@@ -5127,7 +5152,7 @@ async function runPythonCode(code, vfs, opts) {
     res = await rt.run(code, vfs, opts);
   } catch (e) {
     if (isCancelledError(e)) {
-      return { success: false, stdout: '', stderr: 'python: execution cancelled', cancelled: true, io: { in: utf8ByteLength(code), out: 0 } };
+      return { success: false, exitCode: 1, stdout: '', stderr: 'python: execution cancelled', cancelled: true, io: { in: utf8ByteLength(code), out: 0 } };
     }
     throw e;
   }
@@ -5182,9 +5207,13 @@ async function runPythonCode(code, vfs, opts) {
   const commitFailed = (res.writeFailed && res.writeFailed.length > 0)
     || (res.conflicts && res.conflicts.length > 0)
     || (res.notPersisted && res.notPersisted.length > 0);
+  const exitCode = Number.isInteger(res.exitCode) && res.exitCode !== 0
+    ? res.exitCode
+    : (res.error || commitFailed ? 1 : 0);
 
   return {
-    success: !res.error && !commitFailed,
+    success: exitCode === 0 && !res.error && !commitFailed,
+    exitCode: exitCode,
     stdout,
     stderr,
     io: {

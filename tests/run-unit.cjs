@@ -13,6 +13,7 @@ const SUITES = [
   'shell-compat3.test.cjs',
   'shell-compat4.test.cjs',
   'shell-compat5.test.cjs',
+  'python-script-ergonomics.test.cjs',
   'vfs-audit.test.cjs',
   'network.test.cjs',
   'network-runtime.test.cjs',
