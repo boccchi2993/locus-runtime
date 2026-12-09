@@ -84,6 +84,8 @@ async function main() {
   const closeDistServer = () => new Promise((r) => (distServer ? distServer.close(() => r()) : r()));
   let passed = 0;
   let failed = 0;
+  // quarantined known defects (#19): reported, never counted as a pass
+  let knownFailed = 0;
   const check = (name, condition, detail) => {
     if (condition) { passed++; console.log('PASS ' + name); }
     else { failed++; console.log('FAIL ' + name + (detail !== undefined ? ' | ' + detail : '')); }
@@ -211,15 +213,24 @@ async function main() {
     // The denial semantic is the policy marker thrown by denyUserNetwork
     // (index.html). The presentation copy after the marker stays pinned
     // verbatim by the worker-source unit suite (python-authority.test.cjs
-    // DENY_MESSAGE). Measured flake: under heavy machine load Pyodide's
-    // JS->Python exception bridging can fail internally — the traceback then
-    // ends at the call site with "SystemError: error return without
-    // exception set" instead of the JsException carrying the marker, while
-    // the denial itself held (E3b stayed at ZERO requests). That
-    // presentation glitch is transient, so an attempt that failed WITHOUT
-    // presenting the marker is re-observed exactly once; the denial must be
-    // observed on the final attempt or E3 fails. E3b's window below spans
-    // every attempt.
+    // DENY_MESSAGE).
+    //
+    // KNOWN DEFECT — QUARANTINED, NOT FIXED (issue #19; owner decision
+    // 2026-12-09 after a bounded root-cause investigation; first main hit:
+    // run 46837581762 on 5b2c659). After `import pandas` the Pyodide 0.26.4
+    // bridge loses the pending JsException of the first failing
+    // `js.<fn>(...)` method call: the run fails with "SystemError: error
+    // return without exception set" while the denial itself held (ZERO
+    // requests in every observed failure). Stable reproducer:
+    // node tools/repro-e3-exception-loss.cjs
+    //
+    // The boundary stays a hard gate: E3a (the call must FAIL the run) and
+    // E3b (ZERO requests) fail the suite exactly like every other check.
+    // Only the PRESENTATION of the marker (E3) is quarantined — a miss is
+    // reported as KNOWN-FAIL, counted in the summary and leaves a CI
+    // warning; it does not decide the exit code and it is never reported as
+    // a pass. Drop this quarantine together with the fix for #19.
+    const E3_KNOWN_DEFECT_URL = 'https://github.com/boccchi2993/locus-runtime/issues/19';
     const PYTHON_NETWORK_DENIED = 'Python network access is disabled in Locus';
     const isPythonNetworkDenied = (r) => !!r && r.success === false
       && typeof r.output === 'string' && r.output.includes(PYTHON_NETWORK_DENIED);
@@ -234,11 +245,20 @@ async function main() {
       e3 = await runPy(e3payload);
     }
     const e3d = hitsTo('/probe-hit', t);
-    check('E3 js.fetch attempt denied at the policy layer',
-      isPythonNetworkDenied(e3),
-      JSON.stringify(e3).slice(0, 200) + ' …tail: '
-        + (e3 && typeof e3.output === 'string' ? e3.output.slice(-120) : ''));
+    check('E3a the denied js.fetch call FAILS the Python run', !!e3 && e3.success === false,
+      JSON.stringify(e3).slice(0, 200));
     check('E3b js.fetch produced ZERO requests to the probe server', e3d === 0, 'delta=' + e3d);
+    const e3Presented = isPythonNetworkDenied(e3);
+    const e3Detail = JSON.stringify(e3).slice(0, 200) + ' …tail: '
+      + (e3 && typeof e3.output === 'string' ? e3.output.slice(-120) : '');
+    if (e3Presented) {
+      check('E3 js.fetch attempt denied at the policy layer', true, e3Detail);
+    } else {
+      knownFailed++;
+      console.log('KNOWN-FAIL E3 js.fetch attempt denied at the policy layer | ' + e3Detail);
+      console.log('KNOWN-FAIL the denial marker was not presented — known defect #19 (quarantined, not fixed): ' + E3_KNOWN_DEFECT_URL);
+      console.log('::warning title=E3 known defect #19 (quarantined, not fixed)::the denial held (run failed, zero requests) but the marker was not presented — ' + E3_KNOWN_DEFECT_URL);
+    }
 
     // ---- E4 (CASE D): pyodide.http.pyfetch denied, ZERO requests ----
     t = Date.now();
@@ -260,10 +280,10 @@ async function main() {
     // successful run, a SUCCESSFUL run that merely mentions the marker (E4's
     // Python catches the pyfetch denial, so the marker lands in a success),
     // the package-loading denial (a different policy), every
-    // infra-replaced output, and empty/non-object shapes.
-    check('E3c isPythonNetworkDenied separates the denial from every unrelated result shape',
-      isPythonNetworkDenied(e3)
-      && !isPythonNetworkDenied(e2)
+    // infra-replaced output, and empty/non-object shapes. The positive
+    // verdict on e3 is the quarantined E3 check above.
+    check('E3c isPythonNetworkDenied rejects every unrelated result shape',
+      !isPythonNetworkDenied(e2)
       && !isPythonNetworkDenied(e4)
       && !isPythonNetworkDenied({ success: false, output: 'Python package loading is controlled by the Locus runtime; declared runtime packages are provided automatically' })
       && !isPythonNetworkDenied({ success: false, output: 'python execution timed out after 30000ms' })
@@ -720,7 +740,12 @@ async function main() {
       JSON.stringify(await evaluate(cdp, '(window.__e2eErrors || []).slice(0, 3)')));
 
     console.log('---');
-    console.log('e2e-python-authority: ' + passed + ' passed, ' + failed + ' failed');
+    console.log('e2e-python-authority: ' + passed + ' passed, ' + failed + ' failed, '
+      + knownFailed + ' known-fail (quarantined, #19)');
+    if (knownFailed) {
+      console.log('KNOWN DEFECT reproduced in this run — quarantined, NOT fixed: ' + E3_KNOWN_DEFECT_URL
+        + '  (stable reproducer: node tools/repro-e3-exception-loss.cjs)');
+    }
     process.exitCode = failed ? 1 : 0;
   } catch (error) {
     console.error('PYTHON AUTHORITY E2E FAIL: ' + (error && error.stack || error));
