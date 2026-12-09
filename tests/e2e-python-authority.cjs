@@ -226,11 +226,13 @@ async function main() {
     //
     // The boundary stays a hard gate: E3a (the call must FAIL the run) and
     // E3b (ZERO requests) fail the suite exactly like every other check.
-    // Only the PRESENTATION of the marker (E3) is quarantined — a miss is
-    // reported as KNOWN-FAIL, counted in the summary and leaves a CI
-    // warning; it does not decide the exit code and it is never reported as
-    // a pass. Drop this quarantine together with the fix for #19.
+    // Only the PRESENTATION of the marker (E3) is quarantined, and only for
+    // the defect's own signature — a miss is reported as KNOWN-FAIL, counted
+    // separately and leaves a CI warning; it does not decide the exit code
+    // and it is never reported as a pass. Any other miss is still a FAIL.
+    // Drop this quarantine together with the fix for #19.
     const E3_KNOWN_DEFECT_URL = 'https://github.com/boccchi2993/locus-runtime/issues/19';
+    const E3_DEFECT_SIGNATURE = 'SystemError: error return without exception set';
     const PYTHON_NETWORK_DENIED = 'Python network access is disabled in Locus';
     const isPythonNetworkDenied = (r) => !!r && r.success === false
       && typeof r.output === 'string' && r.output.includes(PYTHON_NETWORK_DENIED);
@@ -249,15 +251,22 @@ async function main() {
       JSON.stringify(e3).slice(0, 200));
     check('E3b js.fetch produced ZERO requests to the probe server', e3d === 0, 'delta=' + e3d);
     const e3Presented = isPythonNetworkDenied(e3);
+    // the quarantine is scoped to the defect's own signature: a failed run,
+    // the SystemError text below and ZERO requests. Everything else is a FAIL.
+    const e3KnownDefect = !e3Presented && !!e3 && e3.success === false
+      && typeof e3.output === 'string' && e3.output.includes(E3_DEFECT_SIGNATURE) && e3d === 0;
     const e3Detail = JSON.stringify(e3).slice(0, 200) + ' …tail: '
       + (e3 && typeof e3.output === 'string' ? e3.output.slice(-120) : '');
     if (e3Presented) {
       check('E3 js.fetch attempt denied at the policy layer', true, e3Detail);
-    } else {
+    } else if (e3KnownDefect) {
       knownFailed++;
       console.log('KNOWN-FAIL E3 js.fetch attempt denied at the policy layer | ' + e3Detail);
       console.log('KNOWN-FAIL the denial marker was not presented — known defect #19 (quarantined, not fixed): ' + E3_KNOWN_DEFECT_URL);
       console.log('::warning title=E3 known defect #19 (quarantined, not fixed)::the denial held (run failed, zero requests) but the marker was not presented — ' + E3_KNOWN_DEFECT_URL);
+    } else {
+      // any other miss (another error, or a request got through) is a failure
+      check('E3 js.fetch attempt denied at the policy layer', false, e3Detail);
     }
 
     // ---- E4 (CASE D): pyodide.http.pyfetch denied, ZERO requests ----
