@@ -22,7 +22,9 @@ jobs:
       # BUILT bundle — build first (the documented local order is the same:
       # npm ci && npm run build && npm test)
       - run: npm run build
-      - run: npm test
+      - name: Run npm test
+        timeout-minutes: 10
+        run: npm test
       - name: import purity
         run: node tools/verify-import-purity.mjs
 

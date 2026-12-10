@@ -473,9 +473,10 @@ function createRuntimeSession(workerAssets, onReleased) {
         const note = 'runtime: ' + hit + ' — the run was superseded after its last'
           + ' operation was already dispatched; the settled effect is kept'
           + ' (no rollback), so the run is reported as failed';
+        const exitCode = Number.isInteger(res.exitCode) && res.exitCode !== 0 ? res.exitCode : 1;
         const report = isShell
-          ? { ok: false, isError: true, output: (res.output ? res.output + '\n' : '') + note }
-          : { ok: false, success: false, stderr: (res.stderr ? res.stderr + '\n' : '') + note };
+          ? { ok: false, isError: true, exitCode, output: (res.output ? res.output + '\n' : '') + note }
+          : { ok: false, success: false, exitCode, stderr: (res.stderr ? res.stderr + '\n' : '') + note };
         if (res.io) report.io = { in: res.io.in, out: res.io.out + utf8Length(note) };
         if (struck) report.boundary = struck;
         return Object.assign({}, res, report);
