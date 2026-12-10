@@ -3,20 +3,21 @@
 [![CI](https://github.com/boccchi2993/locus-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/boccchi2993/locus-runtime/actions/workflows/ci.yml)
 
 Browser-local Unix-like execution substrate for Locus: a Linux-like virtual
-filesystem, a shell compatibility layer, Python through a verified Pyodide
-bootstrap, isolated regex-grep workers, and a bounded anonymous network
-transport. Framework-free ES modules — no Vue, no model knowledge, no product
-state.
+filesystem, bounded shell, lazy hash-verified Pyodide Python, isolated grep
+workers, and bounded HTTP/MCP transport. Framework-free ES modules, with no
+Vue, model protocol, or product state.
 
-**Status: repository split complete; implementation merged into `main`.**
-This repository is the authoritative Runtime implementation. It works independently
-of [locus-harness](https://github.com/boccchi2993/locus-harness); [locus-product](https://github.com/boccchi2993/locus-product)
-composes both cores through their public package APIs and pins tested commit pairs.
-The original repository is extraction provenance, not a second implementation to maintain.
-See [provenance](docs/PROVENANCE.md), the
-[M4b mainline verification](https://github.com/boccchi2993/locus-product/blob/main/docs/M4B-MAINLINE-VERIFICATION.md),
-and [maintenance TODO](TODO.md). Split completion does not claim every CI run passed;
-known browser-startup failures remain documented.
+Hosts can embed Runtime in a web app to mount per-user workspaces without
+a remote sandbox container. Pair it with
+[locus-harness](https://github.com/boccchi2993/locus-harness) for model calls,
+streaming, approvals, and task orchestration.
+
+**Start here:** [Locus overview and headless embedding guide](https://github.com/boccchi2993/locus-product/blob/main/README.md) ·
+[For AI agents: reading guide](https://github.com/boccchi2993/locus-product/blob/main/docs/AGENT-READING-GUIDE.md)
+
+**Try it:** [Locus reference workbench](https://locus-browser-agent-runtime.pages.dev)
+
+**Repository history:** [M4B mainline verification (archived)](https://github.com/boccchi2993/locus-product/blob/main/docs/archive/M4B-MAINLINE-VERIFICATION.md) · [Runtime provenance](docs/PROVENANCE.md) · [Maintenance TODO](TODO.md)
 
 ## Install / use
 
