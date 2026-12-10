@@ -48,11 +48,17 @@ const SUITES = [
 ];
 
 let failed = 0;
-for (const s of SUITES) {
+for (const [index, s] of SUITES.entries()) {
+  const ordinal = (index + 1) + '/' + SUITES.length;
+  const startedAt = performance.now();
+  console.log('[unit] start ' + ordinal);
   const r = spawnSync(process.execPath, [path.join(__dirname, s)], { stdio: 'inherit' });
+  const durationMs = Math.round(performance.now() - startedAt);
+  const outcome = r.error ? 'spawn error' : (r.signal || 'exit ' + r.status);
+  console.log('[unit] end ' + ordinal + ' (' + durationMs + ' ms, ' + outcome + ')');
   if (r.status !== 0) {
     failed++;
-    console.error('SUITE FAIL: ' + s);
+    console.error('SUITE FAIL: ' + ordinal);
   }
 }
 console.log('---');
