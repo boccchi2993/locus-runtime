@@ -21,13 +21,18 @@ streaming, approvals, and task orchestration.
 
 ## Install / use
 
-The package is plain ESM and is consumed from a packed tarball (it is
-`private` and not published to npm):
-
 ```bash
-npm pack                                # → locus-runtime-0.1.0.tgz
-npm install ./locus-runtime-0.1.0.tgz   # in a consumer project
+npm install locus-runtime
+# Optional model orchestration:
+npm install @guanhua097/locus-harness
 ```
+
+The package is plain ESM for a bundled browser frontend. These are the approved
+public npm names; public-registry installation has not yet been verified for
+this documentation revision. Run the commands after release, or install the
+release owner's candidate tarballs for prerelease evaluation. The Harness
+repository is named `locus-harness`; its npm import is `@guanhua097/locus-harness`.
+See the [complete OPFS + /api/chat + agent event example](https://github.com/boccchi2993/locus-product#embed-headlessly-in-your-own-web-app).
 
 ```js
 // Everything a host needs: the public entry + the worker assets.
