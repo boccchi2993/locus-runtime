@@ -1,10 +1,26 @@
 {
   "name": "locus-runtime",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
-  "description": "Locus Runtime — browser-local Unix-like execution substrate: Linux-like VFS, shell, verified Pyodide bootstrap, isolated grep workers, bounded anonymous network transport.",
+  "description": "Browser-local runtime for Locus agents with OPFS-backed workspaces, a virtual filesystem and shell, and isolated Python and worker execution.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/boccchi2993/locus-runtime.git"
+  },
+  "homepage": "https://locus-browser-agent-runtime.pages.dev",
+  "keywords": [
+    "locus",
+    "browser-agent",
+    "runtime",
+    "opfs",
+    "virtual-filesystem",
+    "webassembly",
+    "agent-tools"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "exports": {
     ".": "./src/index.js",
     "./workspace": "./src/workspace-api.js",
@@ -12,8 +28,8 @@
   },
   "files": [
     "src",
-    "LICENSE",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "vite build",
